@@ -926,53 +926,91 @@ if(typeof document!=='undefined'){
     }
     return n;
   }
-  function showWeb(data, fresh){
-    if(fresh){ const filled=applyLookup(data.lookup); if(filled){ refresh(); toast(`已讀取 ${filled} 則待查連結的標題與內文`); } }
-    const rels=releases(), bds=bodies(), nrel=Math.max(rels.length,bds.length);
-    webResults=(data.items||[]).map((r,i)=>{ const m=Core.mapSource(r,mains,aggs);
-      let best={score:0,basis:'title'}; for(let k=0;k<nrel;k++){ const x=Core.relScore(r.title,r.text,rels[k]||'',bds[k]||''); if(x.score>best.score) best=x; }
-      let score=best.score, basis=best.basis;
-      if(r.ai){ score=r.ai.related?Math.max(score,0.85):Math.min(score,0.1); basis='ai'; }
-      const inItems=items.some(x=>x.url===r.url || (x.resolved&&x.resolved===r.url) || (x.title && x.media===m.media && Core.similarity(x.title,r.title)>0.9));
-      return {...r, ...m, score, basis, inItems, idx:i, pick:!inItems && (!nrel || score>=Core.CUT)}; })
-      .sort((a,b)=>(b.pick-a.pick)||(b.score-a.score));
-    const when=data.generated_at?new Date(data.generated_at).toLocaleString('zh-TW',{hour12:false}):'';
-    const withText=webResults.filter(r=>r.text).length;
-    $('webMeta').innerHTML=`<span>搜尋時間 ${esc(when)}（讀到內文 ${withText} 則）</span>`+
-      (data.log&&data.log.length?`<details class="slog"><summary>搜尋紀錄</summary><div>${data.log.map(l=>esc(l)).join('<br>')}</div></details>`:'');
-    renderWeb();
-  }
   function updateSiteCount(){ $('siteCount').textContent=searchSites().length; }
   function searchSites(){ return [...new Set(mains.concat(aggs).flatMap(m=>m.domains))].filter(d=>!/nkust\.edu\.tw$|news\.google\.com$/.test(d)); }
-  async function runSearch(){
-    const ep=endpoint(); if(searching||!ep) return;
-    const keywords=[...new Set([...releases().filter(t=>t!=='（未填標題）'), ...$('kw').value.split(/[|｜]/).map(s=>s.trim()).filter(Boolean)])];
-    const urls=$('optLookup').checked?pendingUrls():[];
-    // 沒填新聞稿也可以搜：服務端會改搜「高科大」「高雄科技大學」近幾天的所有新聞
-    searching=true; const btn=$('btnSearch'); btn.disabled=true; const t0=Date.now();
-    btn.textContent='搜尋中… 0 秒'; webResults=[]; renderWeb();
-    const tick=setInterval(()=>{ btn.textContent=`搜尋中… ${Math.round((Date.now()-t0)/1000)} 秒`; },1000);
-    $('webMeta').innerHTML=`<span>正在搜尋${keywords.length?` ${keywords.length} 個關鍵詞`:'「高科大」近幾天的所有新聞（STEP 1 沒填新聞稿）'}${urls.length?`、讀取 ${urls.length} 個待查連結`:''}，通常 1–3 分鐘，請勿關閉頁面</span>`;
-    const ctrl=new AbortController(), guard=setTimeout(()=>ctrl.abort(),360000);
+  /* ---- 搜尋：分段送出，結果邊回來邊顯示 ---- */
+  let webSeq=0, webLog=[], prog={};
+  const normT=t=>Core.norm(t||'');
+  function rescore(r){
+    const rels=releases(), bds=bodies(), nrel=Math.max(rels.length,bds.length);
+    let best={score:0,basis:'title'}; for(let k=0;k<nrel;k++){ const x=Core.relScore(r.title,r.text,rels[k]||'',bds[k]||''); if(x.score>best.score) best=x; }
+    r.score=best.score; r.basis=best.basis;
+    if(r.ai){ r.score=r.ai.related?Math.max(r.score,0.85):Math.min(r.score,0.1); r.basis='ai'; }
+    return nrel;
+  }
+  function addWebResults(list){
+    let n=0;
+    for(const raw of (list||[])){
+      const m=Core.mapSource(raw,mains,aggs);
+      const key=(m.platform?m.media+'/'+m.platform:m.media||raw.source)+'|'+normT(raw.title);
+      if(!raw.title || webResults.some(x=>x.key===key || x.url===raw.url)) continue;
+      const r={...raw, ...m, key, idx:webSeq++};
+      const nrel=rescore(r);
+      r.inItems=items.some(x=>x.url===r.url || (x.resolved&&x.resolved===r.url) || (x.title && x.media===r.media && Core.similarity(x.title,r.title)>0.9));
+      r.pick=!r.inItems && (!nrel || r.score>=Core.CUT);
+      webResults.push(r); n++;
+    }
+    return n;
+  }
+  function renderProg(){
+    const seg=Object.entries(prog).map(([k,v])=>`<span><strong>${esc(k)}</strong>：${esc(v)}</span>`).join('');
+    $('webMeta').innerHTML=seg+(webLog.length?`<details class="slog"><summary>搜尋紀錄</summary><div>${webLog.map(l=>esc(l)).join('<br>')}</div></details>`:'');
+  }
+  async function post(ep, body, ms){
+    const ctrl=new AbortController(), guard=setTimeout(()=>ctrl.abort(), ms||330000);
     try{
       let res;
-      try{ res=await fetch(ep,{method:'POST', signal:ctrl.signal, body:JSON.stringify({keywords, urls, days:+$('days').value||3, releases:releases(), bodies:bodies().map(b=>b.slice(0,3000)), sites:searchSites()})}); }
-      catch(e){ if(e.name==='AbortError') throw new Error('搜尋超過 6 分鐘沒有回應，請縮小搜尋範圍或稍後再試'); throw new Error('連不上搜尋服務。請管理者確認 Apps Script 已部署，且「誰可以存取」選「所有人」'); }
-      if(!res.ok) throw new Error('搜尋服務回應 HTTP '+res.status+'，請管理者確認 Apps Script 部署網址是否正確');
-      const txt=await res.text(); let data;
-      try{ data=JSON.parse(txt); }catch(e){
-        throw new Error(/accounts\.google|ServiceLogin|登入/.test(txt)?'搜尋服務要求登入：Apps Script 部署時「誰可以存取」請改選「所有人」'
-          :/超過|exceeded|timed out|逾時/i.test(txt)?'搜尋服務執行逾時，請稍後再試，或把範圍改成最近 3 天'
-          :'搜尋服務回傳了錯誤頁面，請管理者到 Apps Script「執行作業」查看錯誤');
-      }
-      if(!data.ok) throw new Error('搜尋服務錯誤：'+(data.error||'未知'));
-      if(data.log) setIai(data.log.some(l=>/^iAI 判斷 /.test(l))?'iai':data.log.some(l=>/iAI 未設定/.test(l))?'none':data.log.some(l=>/iAI 判斷失敗/.test(l))?'error':'');
-      showWeb(data, true);
-    }catch(e){
-      const offline=!/github\.io$/.test(location.hostname) && /連不上/.test(e.message);
-      $('webMeta').innerHTML=`<span class="chip c-bad">搜尋失敗</span><span>${esc(offline?'這個預覽頁不能連外，請使用 GitHub 上的網頁':String(e.message||e))}</span>`;
-      $('webMeta').scrollIntoView({block:'nearest'});
-    }finally{ clearTimeout(guard); clearInterval(tick); searching=false; btn.textContent='搜尋網路露出'; btn.disabled=!endpoint(); renderWeb(); }
+      try{ res=await fetch(ep,{method:'POST', signal:ctrl.signal, body:JSON.stringify(body)}); }
+      catch(e){ if(e.name==='AbortError') throw new Error('等太久沒有回應'); throw new Error(!/github\.io$/.test(location.hostname)?'這個預覽頁不能連外，請使用 GitHub 上的網頁':'連不上搜尋服務，請管理者確認 Apps Script 已部署、「誰可以存取」選「所有人」'); }
+      if(!res.ok) throw new Error('搜尋服務回應 HTTP '+res.status);
+      const txt=await res.text();
+      try{ const d=JSON.parse(txt); if(!d.ok) throw new Error(d.error||'搜尋服務錯誤'); return d; }
+      catch(e){ if(e instanceof SyntaxError) throw new Error(/accounts\.google|ServiceLogin/.test(txt)?'搜尋服務要求登入，部署時請選「所有人」':/exceeded|timed out|超過/i.test(txt)?'搜尋服務逾時':'搜尋服務回傳錯誤頁面，請到 Apps Script「執行作業」查看'); throw e; }
+    }finally{ clearTimeout(guard); }
+  }
+  async function runSearch(){
+    const ep=endpoint(); if(searching||!ep) return;
+    const keywords=[...new Set([...releases().filter(t=>t!=='（未填標題）'), ...getKw()])];
+    const urls=$('optLookup').checked?pendingUrls():[];
+    const base={keywords, days:+$('days').value||3, sites:searchSites()};
+    searching=true; const btn=$('btnSearch'); btn.disabled=true; const t0=Date.now();
+    const tick=setInterval(()=>{ btn.textContent=`搜尋中… ${Math.round((Date.now()-t0)/1000)} 秒`; },1000);
+    btn.textContent='搜尋中… 0 秒';
+    webResults=[]; webLog=[]; webSeq=0;
+    prog={'Google 新聞':'搜尋中…','其他媒體網站':'搜尋中…'};
+    if(urls.length) prog['LINE 待查連結']='讀取中…';
+    const nrel=releases().length||bodies().length;
+    prog['iAI 判斷']=nrel?'等搜尋完成':'未填新聞稿，略過';
+    renderProg(); renderWeb();
+    const step=(name, p, ok)=>p.then(d=>{ (d.log||[]).forEach(l=>webLog.push(l)); prog[name]=ok(d); renderProg(); renderWeb(); })
+      .catch(e=>{ prog[name]='失敗：'+e.message; webLog.push(name+' 失敗：'+e.message); renderProg(); });
+    const jobs=[
+      step('Google 新聞', post(ep,{...base, phase:'news'},120000), d=>`✓ 新增 ${addWebResults(d.items)} 則`),
+      step('其他媒體網站', post(ep,{...base, phase:'more'}), d=>`✓ 新增 ${addWebResults(d.items)} 則`)
+    ];
+    if(urls.length) jobs.push(step('LINE 待查連結', post(ep,{action:'page', urls}), d=>{ const n=applyLookup(d.pages); refresh(); return `✓ 補上 ${n} 則標題`; }));
+    await Promise.allSettled(jobs);
+    // iAI 判斷：網路搜尋結果 + LINE 回報的主報導
+    if(nrel){
+      const cand=webResults.filter(r=>!r.inItems).map(r=>({id:'w'+r.idx, source:r.media||r.source, title:r.title, text:(r.text||'').slice(0,300)}))
+        .concat(items.filter(it=>!it.platform && it.media!=='本校官網' && !it.ai && (it.title||it.text)).map(it=>({id:'i'+it.id, source:it.media, title:it.title, text:(it.text||'').slice(0,300)})));
+      if(cand.length){
+        prog['iAI 判斷']=`判斷 ${cand.length} 則中…`; renderProg();
+        await step('iAI 判斷', post(ep,{action:'judge', releases:releases(), bodies:bodies().map(b=>b.slice(0,1500)), items:cand},300000), d=>{
+          setIai(d.source);
+          if(d.source==='none') return '未設定，改用字詞比對';
+          if(d.source==='error') return '暫時無法使用（'+(d.error||'')+'），改用字詞比對';
+          for(const x of d.results||[]){
+            if(x.id[0]==='w'){ const r=webResults.find(y=>'w'+y.idx===x.id); if(r){ r.ai=x.ai; rescore(r); if(!r.inItems) r.pick=r.score>=Core.CUT; } }
+            else { const it=items.find(y=>'i'+y.id===x.id); if(it) it.ai=x.ai; }
+          }
+          refresh(); return `✓ 相關 ${d.related||0} 則／共 ${d.total||0} 則`;
+        });
+      } else { prog['iAI 判斷']='沒有需要判斷的報導'; }
+    }
+    clearInterval(tick); searching=false; btn.textContent='搜尋網路露出'; btn.disabled=!endpoint();
+    prog['完成']=`共找到 ${webResults.length} 則，耗時 ${Math.round((Date.now()-t0)/1000)} 秒`;
+    renderProg(); renderWeb();
   }
   $('btnSearch').onclick=runSearch;
   $('btnTestEp').onclick=async()=>{
@@ -1011,7 +1049,13 @@ if(typeof document!=='undefined'){
   $('webTable').addEventListener('change',e=>{ const i=e.target.dataset.w; if(i==null) return; const r=webResults.find(x=>x.idx==i); if(r) r.pick=e.target.checked; updateAddBtn(); });
   $('btnPickRel').onclick=()=>{ const nrel=releases().length||bodies().length; webResults.forEach(r=>{ if(!r.inItems) r.pick=!nrel||r.score>=Core.CUT; }); renderWeb(); };
   $('btnPickNone').onclick=()=>{ webResults.forEach(r=>{ r.pick=false; }); renderWeb(); };
-  $('btnAddWeb').onclick=()=>{ const add=webResults.filter(r=>r.pick && !r.inItems); if(!add.length){ toast('還沒有勾選要加入的報導'); return; }
+  $('btnAddWeb').onclick=async()=>{ const add=webResults.filter(r=>r.pick && !r.inItems); if(!add.length){ toast('還沒有勾選要加入的報導'); return; }
+    const gn=add.filter(r=>/news\.google\.com/.test(r.url)).map(r=>r.url);
+    if(gn.length && endpoint()){
+      const b=$('btnAddWeb'); b.disabled=true; b.textContent='正在取得媒體原始網址…';
+      try{ const d=await post(endpoint(),{action:'decode', urls:gn},120000); for(const x of d.items||[]){ const r=add.find(y=>y.url===x.gnews_url); if(r && x.url) r.url=x.url; } }catch(e){}
+      b.disabled=false;
+    }
     for(const r of add){ items.push({id:Math.random().toString(36).slice(2,9), media:r.media, platform:r.platform, title:r.title, text:(r.text||'').slice(0,1500), ai:r.ai||null, url:r.url, host:Core.host(r.url), flag:r.flag||'', rel:null, parent:null, reporter:'', date:(r.published||'').slice(0,10), keep:true}); r.inItems=true; r.pick=false; }
     refresh(); renderWeb(); toast(`已加入 ${add.length} 則報導，已依媒體排序併入彙編`); };
 
